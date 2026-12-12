@@ -44,6 +44,13 @@ end)
 -- hotplug or resume. Replaces logging out; see scripts/fix-display.
 -- hl.bind(mainMod .. " + SHIFT + R", hl.dsp.exec_cmd("~/.config/hypr/scripts/fix-display"))
 
+-- LG TV as a monitor (scripts/lgtv): on/off, or take it over from the other
+-- machine; and hand it to the other machine. Locked, so the TV can be pulled
+-- over to a machine sitting at its lock screen.
+local lgtv = "~/.config/hypr/scripts/lgtv"
+hl.bind(mainMod .. " + SHIFT + T", hl.dsp.exec_cmd(lgtv .. " toggle"), { locked = true })
+hl.bind(mainMod .. " + CTRL + T",  hl.dsp.exec_cmd(lgtv .. " other"),  { locked = true })
+
 -- Notification history
 hl.bind(mainMod .. " + N", hl.dsp.exec_cmd(ipc .. "panel-toggle control-center notifications"))
 hl.bind(mainMod .. " + SHIFT + N", hl.dsp.exec_cmd(ipc .. "notification-clear-active && " .. ipc .. "notification-clear-history"))
