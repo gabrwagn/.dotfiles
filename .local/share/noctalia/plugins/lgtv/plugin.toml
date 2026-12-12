@@ -1,0 +1,21 @@
+id = "gabwag/lgtv"
+name = "LG TV"
+version = "1.1.0"
+plugin_api = 42
+author = "gabwag"
+license = "MIT"
+icon = "device-tv"
+description = "Power and input of the LG TV, via ~/.config/hypr/scripts/lgtv"
+tags = ["display", "bar"]
+
+[[widget]]
+id = "tv"
+entry = "tv.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 480
+height = "content"
+max_height = 360
+placement = "attached"

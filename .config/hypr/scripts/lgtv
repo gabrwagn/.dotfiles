@@ -1,0 +1,316 @@
+#!/usr/bin/env -S ${HOME}/.local/share/lgtv-autoinput/venv/bin/python
+"""Drive the shared LG TV like a PC monitor, from the laptop or the desktop.
+
+    lgtv on          wake the TV and show this machine
+    lgtv off         put the TV in standby
+    lgtv toggle      off if the TV shows this machine, otherwise on
+    lgtv other       wake the TV and show the other machine
+    lgtv input ID    wake the TV and show input ID (HDMI_3, ...)
+    lgtv cycle       next input with a source plugged in, if the TV is on
+    lgtv status      print the TV's power state and current app
+    lgtv json        state for the bar panel, as JSON
+
+Hotplug hooks (monitors.lua, laptop). They leave a TV in standby alone:
+
+    lgtv plugged     show this machine
+    lgtv unplugged   back to the other machine, if the TV still shows this one
+
+Does nothing away from home. Per-host state lives in ~/.local/share/lgtv-autoinput,
+out of this public repo: venv with bscpylgtv, pairing key, and net.json:
+
+    {"tv_ip": "...", "tv_mac": "...", "home_gateway_mac": "..."}
+
+Logs: journalctl --user -t lgtv
+"""
+import asyncio
+import fcntl
+import json
+import logging
+import socket
+import struct
+import sys
+import time
+from logging.handlers import SysLogHandler
+from pathlib import Path
+
+from bscpylgtv import WebOsClient
+from bscpylgtv.manifest import MANIFEST
+
+STATE_DIR = Path.home() / ".local/share/lgtv-autoinput"
+NET_FILE = STATE_DIR / "net.json"
+# Set from NET_FILE in __main__.
+TV_IP = TV_MAC = HOME_GATEWAY_MAC = None
+# hostname: (TV input, DRM connector its cable is on, display name)
+HOSTS = {
+    "nausicaa": ("HDMI_3", "HDMI-A-1", "Laptop"),
+    "mononoke": ("HDMI_4", "HDMI-A-2", "Desktop"),
+}
+HOME_APPS = {"com.webos.app.home", ""}
+STANDBY_STATES = {"Power Off", "Suspend", "Active Standby"}
+GOING_DOWN = {"Request Power Off", "Request Active Standby", "Request Suspend", "Prepare Suspend"}
+VERBS = {"on", "off", "toggle", "other", "input", "cycle", "status", "json", "plugged", "unplugged"}
+HOOKS = {"plugged", "unplugged"}
+# One shot: someone is looking at the answer.
+QUERIES = {"status", "json"}
+ATTEMPTS = 4
+REQUEST_TIMEOUT = 10
+WAKE_TIMEOUT = 30
+
+# webOS 26 rejects the stock signed manifest ("blacklisted certificate").
+UNSIGNED_MANIFEST = {k: v for k, v in MANIFEST.items() if k != "signatures"}
+
+log = logging.getLogger("lgtv")
+
+
+def app_id(tv_input):
+    return "com.webos.app." + tv_input.lower().replace("_", "")
+
+
+def gateway_macs():
+    gateways = set()
+    with open("/proc/net/route") as f:
+        next(f)
+        for line in f:
+            _, dest, gw, flags = line.split()[:4]
+            if dest == "00000000" and int(flags, 16) & 2:
+                gateways.add(socket.inet_ntoa(struct.pack("<L", int(gw, 16))))
+    macs = set()
+    with open("/proc/net/arp") as f:
+        next(f)
+        for line in f:
+            ip, _, _, mac = line.split()[:4]
+            if ip in gateways:
+                macs.add(mac.lower())
+    return macs
+
+
+def cable_connected(connector):
+    for status in Path("/sys/class/drm").glob(f"card*-{connector}/status"):
+        return status.read_text().strip() == "connected"
+    return True  # unknown connector: assume it is
+
+
+def has_source(tv_input):
+    # The input list's own "connected" lags and has missed a whole unplug.
+    return bool(tv_input.get("hdmiPlugIn") or tv_input.get("hdmiSignalExist"))
+
+
+def wake_on_lan():
+    packet = b"\xff" * 6 + bytes.fromhex(TV_MAC.replace(":", "")) * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for addr in ("255.255.255.255", TV_IP):
+            try:
+                s.sendto(packet, (addr, 9))
+            except OSError as e:
+                log.debug("WOL to %s: %r", addr, e)
+
+
+async def call(coro):
+    return await asyncio.wait_for(coro, REQUEST_TIMEOUT)
+
+
+class Standby(Exception):
+    """In standby the TV refuses SSAP: close 1008 "Try Again Later (EWS)"."""
+
+
+class TV:
+    client = None
+
+    async def connect(self):
+        await self.close()
+        self.client = await WebOsClient.create(
+            TV_IP,
+            key_file_path=str(STATE_DIR / "keys.sqlite"),
+            states=[],
+            ping_interval=None,
+            timeout_connect=5,
+            connect_retry_attempts=1,
+        )
+        self.client.manifest = UNSIGNED_MANIFEST
+        try:
+            await call(self.client.connect())
+        except Exception as e:
+            await self.close()
+            if "Try Again Later" in repr(e):
+                raise Standby() from e
+            raise
+
+    async def close(self):
+        if self.client:
+            client, self.client = self.client, None
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    async def is_on(self):
+        if self.client is None:
+            try:
+                await self.connect()
+            except Standby:
+                return False
+        ps = await call(self.client.get_power_state())
+        return ps.get("state") not in STANDBY_STATES and ps.get("processing") not in GOING_DOWN
+
+    async def app(self):
+        return await call(self.client.get_current_app())
+
+    async def inputs(self):
+        return await call(self.client.get_inputs())
+
+    async def wait_power(self, on, timeout, nudge=None):
+        # The socket drops while the TV changes power state; is_on reconnects.
+        deadline = time.monotonic() + timeout
+        while True:
+            if nudge:
+                nudge()
+            try:
+                if await self.is_on() == on:
+                    return
+            except Exception as e:
+                log.debug("waiting for power %s: %r", on, e)
+                await self.close()
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"TV still {'off' if on else 'on'} after {timeout}s")
+            await asyncio.sleep(1)
+
+    async def power_on(self):
+        # Wake-on-LAN: SSAP has no working power-on on current webOS. Needs
+        # "Turn on via Wi-Fi" and Quick Start+ on the TV (both on).
+        log.info("waking TV")
+        await self.wait_power(True, WAKE_TIMEOUT, nudge=wake_on_lan)
+
+    async def power_off(self):
+        await call(self.client.power_off())
+        await self.wait_power(False, 10)
+        log.info("TV in standby")
+
+    async def show(self, tv_input):
+        want = app_id(tv_input)
+        for _ in range(3):
+            if await self.app() == want:
+                return
+            # Right after waking, the TV may drop the request; check and resend.
+            await call(self.client.set_input(tv_input))
+            for _ in range(5):
+                await asyncio.sleep(1)
+                if await self.app() == want:
+                    log.info("switched to %s", tv_input)
+                    return
+        raise RuntimeError(f"TV did not switch to {tv_input}")
+
+
+async def describe(tv, on, mine):
+    names = {i: name for i, _, name in HOSTS.values()}
+    state = {"power": "on" if on else "off", "me": mine, "input": None, "inputs": []}
+    if not on:
+        # Standby refuses SSAP, so there is nothing to read: offer the machines.
+        state["inputs"] = [{"id": i, "name": n, "active": True} for i, n in sorted(names.items())]
+        return state
+    app = await tv.app()
+    for i in await tv.inputs():
+        if i["appId"] == app:
+            state["input"] = i["id"]
+        if i["id"] in names or has_source(i):
+            state["inputs"].append({"id": i["id"], "name": names.get(i["id"], i["label"]), "active": has_source(i)})
+    return state
+
+
+async def act(tv, job, mine, theirs, connector):
+    on = await tv.is_on()
+
+    # Resolved once, so a retry after a partial success can't flip it back.
+    if job["verb"] == "toggle":
+        # With this machine's cable out there is nothing to show, so: off.
+        shows_me = on and (await tv.app() == app_id(mine) or not cable_connected(connector))
+        job["verb"] = "off" if shows_me else "on"
+        log.info("toggle: %s", job["verb"])
+    elif job["verb"] == "cycle" and on:
+        app = await tv.app()
+        live = [i for i in await tv.inputs() if has_source(i)]
+        apps = [i["appId"] for i in live]
+        if not live:
+            log.info("cycle: no input has a source")
+            return
+        nxt = live[(apps.index(app) + 1) % len(live)] if app in apps else live[0]
+        job.update(verb="input", arg=nxt["id"])
+        log.info("cycle: %s", nxt["id"])
+    verb = job["verb"]
+
+    if verb == "status":
+        print("on" if on else "off", await tv.app() if on else "")
+    elif verb == "json":
+        print(json.dumps(await describe(tv, on, mine)))
+    elif verb == "off":
+        if on:
+            await tv.power_off()
+    elif verb in ("on", "other", "input"):
+        if not on:
+            await tv.power_on()
+        if verb == "input":
+            await tv.show(job["arg"])
+        elif verb == "other":
+            await tv.show(theirs)
+        elif cable_connected(connector):
+            await tv.show(mine)
+    elif not on:
+        log.info("%s: TV in standby, leaving it", verb)
+    elif verb == "plugged":
+        if cable_connected(connector):
+            await tv.show(mine)
+    elif verb == "unplugged":
+        # After an unplug the TV drops from this machine's input to Home on its
+        # own, so Home counts as still ours; anything else is someone's choice.
+        if (app := await tv.app()) in HOME_APPS | {app_id(mine)}:
+            await tv.show(theirs)
+        else:
+            log.info("unplugged: TV on %s, leaving it", app)
+
+
+async def main(verb, arg):
+    host = socket.gethostname()
+    if host not in HOSTS:
+        log.error("unknown host %s", host)
+        return 1
+    mine, connector, _ = HOSTS[host]
+    theirs = next(i for h, (i, _, _) in HOSTS.items() if h != host)
+
+    job = {"verb": verb, "arg": arg}
+    attempts = 1 if verb in QUERIES else ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        # Only ever talk to "the TV" on the home network, so a foreign device
+        # at the same IP elsewhere never gets a pairing prompt.
+        if HOME_GATEWAY_MAC not in gateway_macs():
+            log.info("not on home network")
+            return 0 if verb in HOOKS else 1
+        tv = TV()
+        try:
+            await act(tv, job, mine, theirs, connector)
+            return 0
+        except Exception as e:
+            log.warning("%s, attempt %d/%d: %r", job["verb"], attempt, attempts, e)
+        finally:
+            await tv.close()
+        if attempt < attempts:
+            await asyncio.sleep(2 * attempt)
+    return 1
+
+
+if __name__ == "__main__":
+    verb, *rest = sys.argv[1:] or [""]
+    if verb not in VERBS or len(rest) != (verb == "input") or not all(r.startswith("HDMI_") for r in rest):
+        sys.exit(__doc__)
+    try:
+        net = json.loads(NET_FILE.read_text())
+        TV_IP, TV_MAC, HOME_GATEWAY_MAC = net["tv_ip"], net["tv_mac"], net["home_gateway_mac"].lower()
+    except (OSError, ValueError, KeyError) as e:
+        sys.exit(f"{NET_FILE}: {e!r}")
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    journal = SysLogHandler(address="/dev/log")
+    journal.ident = "lgtv: "
+    log.addHandler(journal)
+    # Serialize: hooks and clicks run in order instead of racing.
+    with open(STATE_DIR / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sys.exit(asyncio.run(main(verb, rest[0] if rest else None)))

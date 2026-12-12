@@ -35,6 +35,20 @@ if host.is_laptop then
         end, { timeout = 1500, type = "oneshot" })
     end
 
+    -- TV input follows the cable: laptop's input when plugged in, back to
+    -- the desktop when unplugged. Acts only when the settled state changes,
+    -- so HPD blips that settle where they started do nothing, and it starts
+    -- from the current state so a config reload never switches the TV.
+    -- See scripts/lgtv.
+    local lgtv = os.getenv("HOME") .. "/.config/hypr/scripts/lgtv"
+    local tv_docked = hl.get_monitor("HDMI-A-1") ~= nil
+    local function sync_tv()
+        local docked = hl.get_monitor("HDMI-A-1") ~= nil
+        if docked == tv_docked then return end
+        tv_docked = docked
+        hl.exec_cmd(lgtv .. (docked and " plugged" or " unplugged"))
+    end
+
     -- Debounce: a TV switching inputs flaps HPD several times in a few
     -- seconds. Every output add/remove risks Hyprland's wl_output registry
     -- race (hyprwm/Hyprland#12996), which kills clients, the lock included.
@@ -44,7 +58,10 @@ if host.is_laptop then
         gen = gen + 1
         local mine = gen
         hl.timer(function()
-            if mine == gen then apply() end
+            if mine == gen then
+                apply()
+                sync_tv()
+            end
         end, { timeout = 2000, type = "oneshot" })
     end
     hl.on("monitor.added", schedule)
