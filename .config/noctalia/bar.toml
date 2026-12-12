@@ -5,7 +5,7 @@
 # calendar.toml. hyprland/submap comes back via the hypr-submap plugin.
 
 [plugins]
-enabled = ["k4n4t4/hypr-submap", "gabwag/audio-sink-icon"]
+enabled = ["k4n4t4/hypr-submap", "gabwag/audio-sink-icon", "gabwag/lgtv"]
 
 [bar.default]
 position             = "top"
@@ -42,6 +42,7 @@ end    = [
   "ram",
   "volume",
   "sink_icon",
+  "tv",
   "network",
   "notifications",
   "battery",
@@ -91,6 +92,11 @@ hide_when_full = true
 # Headphones glyph while a bluetooth sink is active (local plugin).
 [widget.sink_icon]
 type = "gabwag/audio-sink-icon:sink-icon"
+
+# LG TV on/off and input switching (local plugin, scripts/lgtv). Same on both
+# hosts: "this machine" and "the other machine" come from the hostname.
+[widget.tv]
+type = "gabwag/lgtv:tv"
 
 [widget.audio_visualizer]
 bands = 15
